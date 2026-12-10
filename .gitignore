@@ -1,0 +1,10 @@
+.env
+orientation_cache.json
+__pycache__/
+*.pyc
+photos/
+temp_assets/
+*.mp4
+*.mp3
+*.wav
+*.webm
