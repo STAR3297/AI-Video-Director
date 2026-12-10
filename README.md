@@ -1,4 +1,4 @@
-# AI Reunion Video Director
+# AI Video Director
 
 An end-to-end multimodal AI video production pipeline that transforms raw, unsorted photo folders and music tracks into **1080p Full-HD tribute videos** with automated orientation consensus, perceptual deduplication, AI semantic scene sequencing, smooth crossfade transitions, and an interactive gallery-style slide editor.
 
