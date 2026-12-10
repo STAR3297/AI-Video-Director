@@ -19,7 +19,6 @@ def _convert_to_standard_srgb(img: Image.Image, raw_bytes_path: str) -> Image.Im
 
 
 def render_title_card(text: str, subtitle: str, out_path: str):
-    """Renders a clean minimalist 1920x1080 title/closing card."""
     canvas_w, canvas_h = 1920, 1080
     card = Image.new("RGB", (canvas_w, canvas_h), (18, 20, 26))
     draw = ImageDraw.Draw(card)
@@ -77,6 +76,54 @@ def render_framed_fullscreen(
     composite.convert("RGB").save(out_path, quality=96, subsampling=0)
 
 
+def render_video_segment(
+    src_video: str,
+    slide_idx: int,
+    dur: float,
+    rotate_ccw: int = 0,
+    temp_dir: str = "temp_assets",
+    fps: int = 24,
+) -> str:
+    """
+    Normalizes an input video clip to 1920x1080 @ 24fps (BT.709, yuv420p) over a
+    blurred ambient background so vertical or horizontal videos crossfade smoothly with photos.
+    """
+    os.makedirs(temp_dir, exist_ok=True)
+    clip_mp4 = os.path.abspath(os.path.join(temp_dir, f"seg_{slide_idx:04d}.mp4"))
+    dur = max(1.8, float(dur))
+
+    rot_filter = ""
+    if rotate_ccw == 90:
+        rot_filter = "transpose=2,"
+    elif rotate_ccw == 180:
+        rot_filter = "transpose=1,transpose=1,"
+    elif rotate_ccw == 270:
+        rot_filter = "transpose=1,"
+
+    vf_norm = (
+        f"[0:v]{rot_filter}split[bg][fg];"
+        "[bg]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,boxblur=25:5,eq=brightness=-0.15[bg_blur];"
+        "[fg]scale=1620:880:force_original_aspect_ratio=decrease[fg_scaled];"
+        "[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2,"
+        f"fps={fps},scale=in_color_matrix=auto:out_color_matrix=bt709,format=yuv420p[vout]"
+    )
+
+    cmd = [
+        "ffmpeg", "-y", "-i", os.path.abspath(src_video),
+        "-t", f"{dur:.3f}",
+        "-filter_complex", vf_norm,
+        "-map", "[vout]",
+        "-an",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "19",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        clip_mp4,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg video clip error on slide {slide_idx}:\n{res.stderr}")
+    return clip_mp4
+
+
 def render_single_segment(
     src_img: str,
     slide_idx: int,
@@ -84,7 +131,11 @@ def render_single_segment(
     rotate_ccw: int,
     temp_dir: str = "temp_assets",
     fps: int = 24,
+    is_video: bool = False,
 ) -> str:
+    if is_video:
+        return render_video_segment(src_img, slide_idx, dur, rotate_ccw, temp_dir, fps)
+
     os.makedirs(temp_dir, exist_ok=True)
     frame_jpg = os.path.abspath(os.path.join(temp_dir, f"framed_{slide_idx:04d}.jpg"))
     clip_mp4 = os.path.abspath(os.path.join(temp_dir, f"seg_{slide_idx:04d}.mp4"))
@@ -122,10 +173,6 @@ def merge_segments_with_audio(
     durations: list[float] | None = None,
     xfade_sec: float = 0.45,
 ) -> str:
-    """
-    Joins rendered 1080p clips using smooth FFmpeg xfade crossfade transitions
-    and mixes in the full soundtrack.
-    """
     abs_soundtrack = os.path.abspath(soundtrack_path)
     abs_output = os.path.abspath(output_video)
 
@@ -146,7 +193,6 @@ def merge_segments_with_audio(
             raise RuntimeError(f"FFmpeg merge error:\n{res.stderr}")
         return abs_output
 
-    # Build batched xfade filtergraph in chunks of 20 clips to keep Windows CLI length safe
     batch_files = []
     batch_durations = []
     chunk_size = 20
@@ -192,7 +238,6 @@ def merge_segments_with_audio(
         batch_files.append(batch_out)
         batch_durations.append(total_batch_dur)
 
-    # Final audio + batch join
     if len(batch_files) == 1:
         final_cmd = [
             "ffmpeg", "-y", "-i", batch_files[0], "-i", abs_soundtrack,
@@ -231,7 +276,7 @@ def merge_segments_with_audio(
 def assemble_reunion_video(
     storyboard: dict,
     soundtrack_path: str,
-    photos_dir: str = "photos",
+    photos_dir: str = "sample_photos",
     output_video: str = "reunion_tribute.mp4",
     temp_dir: str = "temp_assets",
     progress_callback=None,
@@ -248,6 +293,7 @@ def assemble_reunion_video(
                     "duration": max(2.0, float(s.get("duration", 3.5))),
                     "rotate_ccw": int(s.get("rotate_ccw", 0)),
                     "scene_tag": s.get("scene_tag", "candid"),
+                    "is_video": bool(s.get("is_video", False)),
                 })
 
     rendered_slides = []
@@ -255,7 +301,6 @@ def assemble_reunion_video(
     durations = []
     total = len(all_slides)
 
-    # Opening AI Title Card (3.0s)
     title_jpg = os.path.abspath(os.path.join(temp_dir, "card_open.jpg"))
     title_mp4 = os.path.abspath(os.path.join(temp_dir, "card_open.mp4"))
     render_title_card(
@@ -276,7 +321,8 @@ def assemble_reunion_video(
 
     for idx, slide in enumerate(all_slides):
         if progress_callback:
-            progress_callback(idx, total, f"{slide['filename']} [{slide['scene_tag']}]")
+            media_kind = "VIDEO" if slide["is_video"] else "PHOTO"
+            progress_callback(idx, total, f"[{media_kind} | {slide['scene_tag']}] {slide['filename']}")
 
         clip_mp4 = render_single_segment(
             src_img=slide["src_img"],
@@ -284,6 +330,7 @@ def assemble_reunion_video(
             dur=slide["duration"],
             rotate_ccw=slide["rotate_ccw"],
             temp_dir=temp_dir,
+            is_video=slide["is_video"],
         )
         slide["idx"] = idx
         slide["clip_mp4"] = clip_mp4
@@ -291,12 +338,11 @@ def assemble_reunion_video(
         clip_paths.append(clip_mp4)
         durations.append(slide["duration"])
 
-    # Closing AI Tribute Card (3.5s)
     close_jpg = os.path.abspath(os.path.join(temp_dir, "card_close.jpg"))
     close_mp4 = os.path.abspath(os.path.join(temp_dir, "card_close.mp4"))
     render_title_card(
         storyboard.get("closing_card", "Here's to Lifelong Friendship"),
-        "Created with AI Reunion Video Director",
+        "Created with AI Video Director",
         close_jpg,
     )
     subprocess.run(

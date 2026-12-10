@@ -1,7 +1,11 @@
 import os
 import streamlit as st
 import streamlit.components.v1 as components
-from director_ai import get_folder_photos, build_full_length_storyboard
+from director_ai import (
+    get_folder_photos,
+    build_full_length_storyboard,
+    extract_video_preview_frame,
+)
 from audio_fetcher import prepare_full_soundtrack
 from video_assembler import (
     assemble_reunion_video,
@@ -10,25 +14,25 @@ from video_assembler import (
 )
 from orientation_fixer import load_upright_image, set_manual_orientation
 
-st.set_page_config(page_title="AI Reunion Video Director", page_icon="🎬", layout="wide")
-st.title("🎬 AI Reunion & Event Video Director")
-st.caption("Render full 1080p reunion videos, open Gallery View to tap any slide, and rotate or remove it in 1 second.")
+st.set_page_config(page_title="AI Video Director", page_icon="🎬", layout="wide")
+st.title("🎬 AI Video Director")
+st.caption("Supports mixed photos & video clips — auto-orients, removes duplicates, sequences scenes via Groq Vision, and renders 1080p crossfaded videos.")
 
-default_folder = os.path.abspath("photos")
-folder_path = st.text_input("Photos Folder Path", value=default_folder)
+default_folder = os.path.abspath("sample_photos")
+folder_path = st.text_input("Media Folder Path (Photos & Video Clips)", value=default_folder)
 
 if os.path.isdir(folder_path):
-    detected_images = get_folder_photos(folder_path)
-    st.info(f"📁 Found **{len(detected_images)}** images inside `{folder_path}`")
+    detected_media = get_folder_photos(folder_path)
+    st.info(f"📁 Found **{len(detected_media)}** photos/videos inside `{folder_path}`")
 else:
-    detected_images = []
+    detected_media = []
     st.warning("Folder path not found.")
 
 max_photos = st.slider(
-    "Max photos to include (supports 100+)",
-    min_value=10,
-    max_value=max(120, len(detected_images)),
-    value=min(120, len(detected_images)) if detected_images else 100,
+    "Max clips/photos to include (supports 100+)",
+    min_value=2,
+    max_value=max(120, len(detected_media)),
+    value=min(120, len(detected_media)) if detected_media else 20,
 )
 
 song_mode = st.radio(
@@ -41,8 +45,8 @@ song_mode = st.radio(
 use_full_songs = song_mode.startswith("Use COMPLETE")
 
 event_notes = st.text_area(
-    "Event & Batch Details",
-    value="Dad's Zilla Parishad High School Batch Reunion — nostalgic classroom memories, heartfelt smiles after decades apart, and joyful celebration of lifelong friendship.",
+    "Event & Story Details",
+    value="Memorable reunion and celebration highlights — nostalgic smiles, candid laughter, and lifelong friendship.",
 )
 
 songs_text = st.text_area(
@@ -50,19 +54,19 @@ songs_text = st.text_area(
     placeholder="https://youtu.be/...\nMustafa Mustafa Telugu song",
 )
 
-if st.button("Auto-Orient, Mix Songs & Render Full Video", type="primary"):
-    if not detected_images or not songs_text.strip():
-        st.error("Please make sure your folder has photos and enter at least 1 song name or link.")
+if st.button("Auto-Orient, Sequence Scenes & Render Full Video", type="primary"):
+    if not detected_media or not songs_text.strip():
+        st.error("Please make sure your folder has photos/videos and enter at least 1 song name or link.")
     else:
         song_list = [s.strip() for s in songs_text.splitlines() if s.strip()]
 
-        with st.spinner("1/3 Preparing & mixing songs..."):
+        with st.spinner("1/3 Preparing & mixing soundtrack..."):
             soundtrack_path, track_info = prepare_full_soundtrack(
                 song_inputs=song_list,
                 use_full_songs=use_full_songs,
             )
 
-        with st.spinner("2/3 Auto-orienting & removing duplicate photos..."):
+        with st.spinner("2/3 Auto-orienting, deduplicating & classifying scenes with Groq Vision..."):
             storyboard = build_full_length_storyboard(
                 folder_path=folder_path,
                 event_description=event_notes,
@@ -70,13 +74,13 @@ if st.button("Auto-Orient, Mix Songs & Render Full Video", type="primary"):
                 max_photos_to_use=max_photos,
             )
 
-        st.subheader("3/3 Rendering Full 1080p Video...")
+        st.subheader("3/3 Rendering Full 1080p Video with Crossfades...")
         prog_bar = st.progress(0.0)
         status_txt = st.empty()
 
         def on_progress(idx: int, total: int, fname: str):
             prog_bar.progress(min(1.0, (idx + 1) / max(1, total)))
-            status_txt.text(f"Rendering slide {idx + 1}/{total}: {fname}")
+            status_txt.text(f"Rendering clip {idx + 1}/{total}: {fname}")
 
         final_mp4, rendered_slides = assemble_reunion_video(
             storyboard=storyboard,
@@ -93,21 +97,33 @@ if st.button("Auto-Orient, Mix Songs & Render Full Video", type="primary"):
         st.session_state["scroll_to_editor"] = False
         st.rerun()
 
-# Video Player + Phone-Gallery Style Edit Button
+
+def get_slide_thumbnail(slide: dict, max_size: int = 380):
+    if slide.get("is_video"):
+        img = extract_video_preview_frame(slide["src_img"])
+        if slide["rotate_ccw"] != 0:
+            img = img.rotate(slide["rotate_ccw"], expand=True)
+    else:
+        img = load_upright_image(slide["src_img"], precomputed_angle=slide["rotate_ccw"])
+    img.thumbnail((max_size, max_size))
+    return img
+
+
+# Video Player + Gallery Slide Editor
 if "final_video_path" in st.session_state and os.path.exists(st.session_state["final_video_path"]):
     vid_path = st.session_state["final_video_path"]
     slides = st.session_state.get("rendered_slides", [])
 
-    st.success(f"Full 1080p reunion video ready ({len(slides)} slides)!")
+    st.success(f"Full 1080p video ready ({len(slides)} clips/photos)!")
     st.video(vid_path)
 
     action_col1, action_col2 = st.columns([1, 1])
     with action_col1:
         with open(vid_path, "rb") as vid:
             st.download_button(
-                "⬇️ Download Reunion Video (.mp4)",
+                "⬇️ Download Video (.mp4)",
                 vid,
-                file_name="Dad_Full_School_Reunion.mp4",
+                file_name="reunion_tribute.mp4",
                 use_container_width=True,
             )
     with action_col2:
@@ -118,7 +134,6 @@ if "final_video_path" in st.session_state and os.path.exists(st.session_state["f
             st.session_state["scroll_to_editor"] = not is_open
             st.rerun()
 
-    # Phone-Gallery Filmstrip & Selected Frame Editor
     if st.session_state.get("gallery_edit_open", False) and slides:
         st.divider()
         st.markdown('<div id="slide-editor-anchor"></div>', unsafe_allow_html=True)
@@ -139,31 +154,33 @@ if "final_video_path" in st.session_state and os.path.exists(st.session_state["f
 
         sel_idx = min(st.session_state.get("selected_slide_idx", 0), len(slides) - 1)
         target = slides[sel_idx]
-        start_sec = round(sum(x["duration"] for x in slides[:sel_idx]), 1)
+        start_sec = round(sum(x["duration"] for x in slides[:sel_idx]) + 3.0, 1)
 
-        st.subheader(f"🖼️ Editing Slide #{sel_idx + 1} of {len(slides)} (Appears at {start_sec}s)")
+        st.subheader(f"🖼️ Editing Clip #{sel_idx + 1} of {len(slides)} (Appears at ~{start_sec}s)")
 
         edit_left, edit_right = st.columns([1, 2])
         with edit_left:
-            preview_img = load_upright_image(target["src_img"], precomputed_angle=target["rotate_ccw"])
-            preview_img.thumbnail((380, 380))
+            preview_img = get_slide_thumbnail(target, max_size=380)
             st.image(preview_img, caption=target["filename"], use_container_width=True)
 
         with edit_right:
-            st.write(f"**Current Rotation:** `{target['rotate_ccw']}°` | **Duration:** `{target['duration']}s`")
+            media_label = "Video Clip" if target.get("is_video") else "Photo"
+            st.write(f"**Type:** `{media_label}` | **Rotation:** `{target['rotate_ccw']}°` | **Duration:** `{target['duration']}s`")
             b1, b2, b3 = st.columns(3)
 
             with b1:
                 if st.button("↻ Rotate 90° CW", use_container_width=True):
                     new_angle = (target["rotate_ccw"] + 270) % 360
                     target["rotate_ccw"] = new_angle
-                    set_manual_orientation(target["src_img"], new_angle)
-                    with st.spinner("Updating slide (~1s)..."):
+                    if not target.get("is_video"):
+                        set_manual_orientation(target["src_img"], new_angle)
+                    with st.spinner("Updating clip..."):
                         target["clip_mp4"] = render_single_segment(
                             target["src_img"],
                             target["idx"],
                             target["duration"],
                             new_angle,
+                            is_video=target.get("is_video", False),
                         )
                         merge_segments_with_audio(
                             [s["clip_mp4"] for s in slides],
@@ -176,13 +193,15 @@ if "final_video_path" in st.session_state and os.path.exists(st.session_state["f
                 if st.button("↺ Rotate 90° CCW", use_container_width=True):
                     new_angle = (target["rotate_ccw"] + 90) % 360
                     target["rotate_ccw"] = new_angle
-                    set_manual_orientation(target["src_img"], new_angle)
-                    with st.spinner("Updating slide (~1s)..."):
+                    if not target.get("is_video"):
+                        set_manual_orientation(target["src_img"], new_angle)
+                    with st.spinner("Updating clip..."):
                         target["clip_mp4"] = render_single_segment(
                             target["src_img"],
                             target["idx"],
                             target["duration"],
                             new_angle,
+                            is_video=target.get("is_video", False),
                         )
                         merge_segments_with_audio(
                             [s["clip_mp4"] for s in slides],
@@ -192,11 +211,11 @@ if "final_video_path" in st.session_state and os.path.exists(st.session_state["f
                     st.rerun()
 
             with b3:
-                if st.button("🗑️ Remove Slide", use_container_width=True):
+                if st.button("🗑️ Remove Clip", use_container_width=True):
                     slides.pop(sel_idx)
                     st.session_state["rendered_slides"] = slides
                     st.session_state["selected_slide_idx"] = max(0, sel_idx - 1)
-                    with st.spinner("Removing slide & updating video (~1s)..."):
+                    with st.spinner("Removing clip & updating video..."):
                         merge_segments_with_audio(
                             [s["clip_mp4"] for s in slides],
                             st.session_state["soundtrack_path"],
@@ -205,7 +224,7 @@ if "final_video_path" in st.session_state and os.path.exists(st.session_state["f
                     st.rerun()
 
         st.divider()
-        st.write("**All Video Slides (Click any slide below — page will jump straight to the editor above):**")
+        st.write("**All Video Clips & Slides (Click any item to jump straight to the editor above):**")
 
         cols_per_row = 6
         for row_start in range(0, len(slides), cols_per_row):
@@ -215,11 +234,11 @@ if "final_video_path" in st.session_state and os.path.exists(st.session_state["f
                 if idx >= len(slides):
                     break
                 s = slides[idx]
-                t_sec = round(sum(x["duration"] for x in slides[:idx]), 1)
+                t_sec = round(sum(x["duration"] for x in slides[:idx]) + 3.0, 1)
+                tag_icon = "🎥" if s.get("is_video") else "🖼️"
                 with row_cols[offset]:
-                    thumb = load_upright_image(s["src_img"], precomputed_angle=s["rotate_ccw"])
-                    thumb.thumbnail((180, 180))
-                    st.image(thumb, caption=f"#{idx + 1} ({t_sec}s)", use_container_width=True)
+                    thumb = get_slide_thumbnail(s, max_size=180)
+                    st.image(thumb, caption=f"{tag_icon} #{idx + 1} ({t_sec}s)", use_container_width=True)
                     btn_type = "primary" if idx == sel_idx else "secondary"
                     btn_text = "Editing" if idx == sel_idx else f"Select #{idx + 1}"
                     if st.button(btn_text, key=f"sel_slide_{idx}", type=btn_type, use_container_width=True):

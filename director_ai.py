@@ -3,6 +3,7 @@ import io
 import re
 import json
 import base64
+import cv2
 import numpy as np
 from PIL import Image, ImageFilter, ImageStat, ImageDraw, ImageFont
 from groq import Groq
@@ -12,10 +13,17 @@ from orientation_fixer import detect_orientations_batch, load_upright_image
 load_dotenv()
 client = Groq(api_key=os.getenv("GROQ_API_KEY"), timeout=15.0)
 
-SUPPORTED_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm")
+SUPPORTED_EXTS = IMAGE_EXTS + VIDEO_EXTS
+
+
+def is_video_file(path: str) -> bool:
+    return path.lower().endswith(VIDEO_EXTS)
 
 
 def get_folder_photos(folder_path: str) -> list[str]:
+    """Returns all supported images and video clips in the folder."""
     found = []
     for root, _, files in os.walk(folder_path):
         for fname in sorted(files):
@@ -24,17 +32,45 @@ def get_folder_photos(folder_path: str) -> list[str]:
     return found
 
 
-def compute_visual_fingerprint(image_path: str, angle_ccw: int) -> tuple[float, int, np.ndarray]:
+def extract_video_preview_frame(video_path: str) -> Image.Image:
+    """Extracts the middle frame of a video clip as a PIL RGB Image."""
+    cap = cv2.VideoCapture(video_path)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total_frames > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2)
+    ret, frame = cap.read()
+    cap.release()
+    if not ret or frame is None:
+        return Image.new("RGB", (640, 360), (24, 24, 28))
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(rgb)
+
+
+def get_video_duration(video_path: str, max_clip_sec: float = 6.0) -> float:
+    """Returns video duration in seconds, capped between 2.0s and max_clip_sec."""
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    cap.release()
+    dur = frames / fps if fps > 0 else 4.0
+    return round(min(max_clip_sec, max(2.0, dur)), 2)
+
+
+def compute_visual_fingerprint(media_path: str, angle_ccw: int) -> tuple[float, int, np.ndarray]:
     try:
-        img = load_upright_image(image_path, precomputed_angle=angle_ccw)
+        if is_video_file(media_path):
+            img = extract_video_preview_frame(media_path)
+        else:
+            img = load_upright_image(media_path, precomputed_angle=angle_ccw)
+
         pixel_area = img.width * img.height
         gray = img.convert("L").resize((256, 256))
         brightness = ImageStat.Stat(gray).mean[0]
-        if brightness < 20 or brightness > 248:
+        if brightness < 15 or brightness > 250:
             return 0.0, 0, np.array([])
 
         edges = gray.filter(ImageFilter.FIND_EDGES)
-        sharpness = ImageStat.Stat(edges).stddev[0]
+        sharpness = max(1.0, ImageStat.Stat(edges).stddev[0])
         quality_score = sharpness * (1.0 + np.log1p(pixel_area / 100000.0))
 
         small = gray.resize((9, 8))
@@ -79,15 +115,15 @@ def is_visual_duplicate(
     return False
 
 
-def classify_scenes_with_groq_vision(photo_items: list[tuple[str, int]]) -> dict[str, str]:
+def classify_scenes_with_groq_vision(media_items: list[tuple[str, int]]) -> dict[str, str]:
     """
-    Uses Groq Vision (qwen/qwen3.8-27b) on 3x3 contact sheets to classify each photo into
-    semantic narrative chapters: 'archival', 'candid', 'group', or 'celebration'.
+    Uses Groq Vision (qwen/qwen3.8-27b) on 3x3 contact sheets to classify photos and
+    video thumbnails into semantic chapters: 'archival', 'candid', 'group', or 'celebration'.
     """
-    scene_tags = {p: "candid" for p, _ in photo_items}
+    scene_tags = {p: "candid" for p, _ in media_items}
 
-    for start in range(0, len(photo_items), 9):
-        chunk = photo_items[start : start + 9]
+    for start in range(0, len(media_items), 9):
+        chunk = media_items[start : start + 9]
         cols = 3
         rows = (len(chunk) + cols - 1) // cols
         cell_size = 280
@@ -96,7 +132,11 @@ def classify_scenes_with_groq_vision(photo_items: list[tuple[str, int]]) -> dict
         font = ImageFont.load_default(size=22)
 
         for idx, (path, angle) in enumerate(chunk):
-            img = load_upright_image(path, precomputed_angle=angle)
+            if is_video_file(path):
+                img = extract_video_preview_frame(path)
+            else:
+                img = load_upright_image(path, precomputed_angle=angle)
+
             img.thumbnail((cell_size - 12, cell_size - 32), Image.Resampling.LANCZOS)
             r, c = divmod(idx, cols)
             x0, y0 = c * cell_size, r * cell_size
@@ -109,7 +149,7 @@ def classify_scenes_with_groq_vision(photo_items: list[tuple[str, int]]) -> dict
         b64_sheet = base64.b64encode(buf.getvalue()).decode("utf-8")
 
         prompt = (
-            f"Classify each numbered photo (#0 to #{len(chunk)-1}) into ONE semantic category "
+            f"Classify each numbered frame (#0 to #{len(chunk)-1}) into ONE semantic category "
             "for video storytelling: 'archival' (old/vintage/formal portraits), "
             "'candid' (casual conversations, smiles, small pairs), "
             "'group' (large batch/team group photos), or 'celebration' (stage, cake, cheering, festive). "
@@ -146,7 +186,6 @@ def classify_scenes_with_groq_vision(photo_items: list[tuple[str, int]]) -> dict
 
 
 def generate_narrative_cards(event_description: str, song_names: list[str]) -> tuple[str, str]:
-    """Generates a concise opening title and closing tribute line via Groq Llama-3.3-70B."""
     try:
         res = client.chat.completions.create(
             model="llama-3.3-70b-versatile",
@@ -176,15 +215,16 @@ def build_full_length_storyboard(
     max_photos_to_use: int = 120,
     remove_duplicates: bool = True,
 ) -> dict:
-    all_photos = get_folder_photos(folder_path)
-    if not all_photos:
-        raise ValueError(f"No images found inside folder: {folder_path}")
+    all_media = get_folder_photos(folder_path)
+    if not all_media:
+        raise ValueError(f"No supported images or videos found inside folder: {folder_path}")
 
-    orientation_angles = detect_orientations_batch(all_photos)
+    image_only = [p for p in all_media if not is_video_file(p)]
+    orientation_angles = detect_orientations_batch(image_only) if image_only else {}
 
     candidates = []
-    for p in all_photos:
-        angle = orientation_angles.get(p, 0)
+    for p in all_media:
+        angle = 0 if is_video_file(p) else orientation_angles.get(p, 0)
         q_score, dhash_int, hist = compute_visual_fingerprint(p, angle)
         if q_score > 0:
             candidates.append((q_score, dhash_int, hist, p, angle))
@@ -194,18 +234,17 @@ def build_full_length_storyboard(
     unique_sharp = []
     seen_fingerprints = []
     for q_score, dhash_int, hist, p, angle in candidates:
-        if remove_duplicates and is_visual_duplicate(dhash_int, hist, seen_fingerprints):
-            continue
+        if remove_duplicates and not is_video_file(p):
+            if is_visual_duplicate(dhash_int, hist, seen_fingerprints):
+                continue
         seen_fingerprints.append((dhash_int, hist))
         unique_sharp.append((p, angle))
         if len(unique_sharp) >= max_photos_to_use:
             break
 
-    # Semantic Scene Classification + Narrative Arc Ordering:
-    # Act 1: archival -> Act 2: candid -> Act 3: group -> Act 4: celebration
     scene_map = classify_scenes_with_groq_vision(unique_sharp)
     arc_order = {"archival": 0, "candid": 1, "group": 2, "celebration": 3}
-    sequenced_photos = sorted(
+    sequenced_media = sorted(
         unique_sharp,
         key=lambda item: (arc_order.get(scene_map.get(item[0], "candid"), 1), item[0]),
     )
@@ -214,34 +253,37 @@ def build_full_length_storyboard(
         event_description, [t["song"] for t in track_info]
     )
 
-    total_photos = len(sequenced_photos)
+    total_items = len(sequenced_media)
     total_audio_sec = sum(t["duration"] for t in track_info)
-    avg_slide_duration = max(2.2, total_audio_sec / max(1, total_photos))
+    avg_slide_duration = max(2.2, total_audio_sec / max(1, total_items))
 
     acts = []
-    photo_cursor = 0
+    cursor = 0
 
     for idx, track in enumerate(track_info):
-        if photo_cursor >= total_photos:
+        if cursor >= total_items:
             break
 
         if idx == len(track_info) - 1:
-            assigned_photos = sequenced_photos[photo_cursor:]
+            assigned_items = sequenced_media[cursor:]
         else:
-            share = max(1, round((track["duration"] / total_audio_sec) * total_photos))
-            assigned_photos = sequenced_photos[photo_cursor : photo_cursor + share]
+            share = max(1, round((track["duration"] / total_audio_sec) * total_items))
+            assigned_items = sequenced_media[cursor : cursor + share]
 
-        photo_cursor += len(assigned_photos)
-        exact_dur = track["duration"] / max(1, len(assigned_photos))
+        cursor += len(assigned_items)
+        default_dur = track["duration"] / max(1, len(assigned_items))
 
         slides = []
-        for full_path, angle in assigned_photos:
+        for full_path, angle in assigned_items:
+            vid_flag = is_video_file(full_path)
+            dur = get_video_duration(full_path) if vid_flag else round(default_dur, 3)
             slides.append(
                 {
                     "filename": os.path.relpath(full_path, folder_path),
-                    "duration": round(exact_dur, 3),
+                    "duration": dur,
                     "rotate_ccw": angle,
                     "scene_tag": scene_map.get(full_path, "candid"),
+                    "is_video": vid_flag,
                 }
             )
 
@@ -256,7 +298,7 @@ def build_full_length_storyboard(
     return {
         "title_card": title_text,
         "closing_card": closing_text,
-        "total_photos_used": total_photos,
+        "total_photos_used": total_items,
         "duplicates_removed": len(candidates) - len(unique_sharp),
         "total_video_seconds": round(total_audio_sec, 1),
         "avg_seconds_per_photo": round(avg_slide_duration, 2),
